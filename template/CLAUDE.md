@@ -28,7 +28,7 @@ There's no Mac. Everything compiles on GitHub's `xcode-27` runners.
 - **TestFlight** builds run from the **app-starter** repo, which holds the signing secrets. Attach it with push access too, then:
 
   ```
-  gh workflow run ship.yml -R Arrowhead29/app-starter -f repo={{REPO}}
+  gh workflow run ship.yml -R Arrowhead29/app-starter --ref main -f repo={{REPO}}
   ```
 
 - The first Ship for a new app registers `app.starterapp.ios` and stops, because only Kyle can make the app's record in App Store Connect. The run's summary has the steps. After that, every run ships.

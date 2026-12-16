@@ -25,7 +25,7 @@ Kyle says something like "start a new app called TV Remote".
 
    It needs Pillow and numpy. `--category`, `--icon`, `--initials`, `--bundle` and `--module` are optional; run it with `--help`. Keep the `--out` folder named after the repo.
 5. **Push it to main** and wait for the compile to pass.
-6. **Run Ship:** `gh workflow run ship.yml -R Arrowhead29/app-starter -f repo=tv-remote`. The first run registers the bundle ID and stops. Then Kyle makes the app's record in App Store Connect, which only he can do. The steps are in the run's summary.
+6. **Run Ship:** `gh workflow run ship.yml -R Arrowhead29/app-starter --ref main -f repo=tv-remote`. The first run registers the bundle ID and stops. Then Kyle makes the app's record in App Store Connect, which only he can do. The steps are in the run's summary.
 7. **Run Ship again** once he has. From then on, follow the new repo's own `CLAUDE.md`.
 
 ## Changing the starter

@@ -2,7 +2,7 @@ name: Ship
 
 # Signs any of this account's native iPhone apps and uploads it to TestFlight:
 #
-#   gh workflow run ship.yml -R <owner>/app-starter -f repo=tv-remote
+#   gh workflow run ship.yml -R <owner>/app-starter --ref main -f repo=tv-remote
 #
 # The four signing secrets live in this repo only, so a new app never needs its own. The app's
 # repo has to be public, with its .xcodeproj at the top level.
