@@ -1,0 +1,216 @@
+name: Ship
+
+# Signs any of this account's native iPhone apps and uploads it to TestFlight:
+#
+#   gh workflow run ship.yml -R <owner>/app-starter -f repo=tv-remote
+#
+# The four signing secrets live in this repo only, so a new app never needs its own. The app's
+# repo has to be public, with its .xcodeproj at the top level.
+#
+# The first run for a new app registers its bundle ID with Apple, then stops and says how to
+# make the app's record in App Store Connect, the one step Apple has no API for. Every run
+# after that ships.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: The app's repo, like tv-remote
+        type: string
+        required: true
+      ref:
+        description: Branch, tag or commit to build
+        type: string
+        default: main
+
+run-name: Ship ${{ inputs.repo }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ship-${{ inputs.repo }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Check with Apple
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+    outputs:
+      ready: ${{ steps.app.outputs.ready }}
+      build: ${{ steps.app.outputs.build }}
+      scheme: ${{ steps.project.outputs.scheme }}
+      bundle_ids: ${{ steps.project.outputs.bundle_ids }}
+    steps:
+      - name: Check the repo name
+        env:
+          REPO: ${{ inputs.repo }}
+        run: |
+          if [[ ! "$REPO" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Pass just the repo's name, like tv-remote. Only this account's repos can be shipped."
+            exit 1
+          fi
+
+      # Trims stray whitespace from the IDs and checks each secret's shape (never prints values).
+      - name: Check secrets
+        env:
+          RAW_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          RAW_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+          CERTIFICATE_PRIVATE_KEY: ${{ secrets.CERTIFICATE_PRIVATE_KEY }}
+        run: |
+          fail=0
+          ISSUER=$(printf '%s' "$RAW_ISSUER_ID" | tr -d '[:space:]')
+          KEYID=$(printf '%s' "$RAW_KEY_ID" | tr -d '[:space:]')
+          [ -n "$ISSUER" ] && echo "::add-mask::$ISSUER"
+          [ -n "$KEYID" ] && echo "::add-mask::$KEYID"
+          uuid='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          keyid='^[A-Z0-9]{10}$'
+          if [[ ! "$ISSUER" =~ $uuid ]]; then
+            echo "::error::APP_STORE_CONNECT_ISSUER_ID is missing or isn't a 36-character ID with dashes (it is ${#ISSUER} characters)."; fail=1
+          fi
+          if [[ ! "$KEYID" =~ $keyid ]]; then
+            echo "::error::APP_STORE_CONNECT_KEY_IDENTIFIER is missing or isn't 10 capital letters and digits (it is ${#KEYID} characters)."; fail=1
+          fi
+          if ! grep -q -- "-----BEGIN PRIVATE KEY-----" <<< "$APP_STORE_CONNECT_PRIVATE_KEY" || ! grep -q -- "-----END PRIVATE KEY-----" <<< "$APP_STORE_CONNECT_PRIVATE_KEY"; then
+            echo "::error::APP_STORE_CONNECT_PRIVATE_KEY should be the whole .p8 file, including the BEGIN and END PRIVATE KEY lines."; fail=1
+          fi
+          if ! grep -q -- "-----BEGIN RSA PRIVATE KEY-----" <<< "$CERTIFICATE_PRIVATE_KEY" || ! grep -q -- "-----END RSA PRIVATE KEY-----" <<< "$CERTIFICATE_PRIVATE_KEY"; then
+            echo "::error::CERTIFICATE_PRIVATE_KEY should be the whole signing key file (not .pub), including the BEGIN and END RSA PRIVATE KEY lines."; fail=1
+          fi
+          echo "APP_STORE_CONNECT_ISSUER_ID=$ISSUER" >> "$GITHUB_ENV"
+          echo "APP_STORE_CONNECT_KEY_IDENTIFIER=$KEYID" >> "$GITHUB_ENV"
+          exit $fail
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Read the project
+        id: project
+        run: |
+          project=$(find . -maxdepth 1 -name '*.xcodeproj' | head -1)
+          if [ -z "$project" ]; then
+            echo "::error::There's no .xcodeproj at the top level of this repo."; exit 1
+          fi
+          # Shortest first: the app itself, then any extensions (app.x.ios, app.x.ios.widget).
+          ids=$(sed -n 's/.*PRODUCT_BUNDLE_IDENTIFIER = "\{0,1\}\([A-Za-z0-9.-]*\)"\{0,1\};.*/\1/p' "$project/project.pbxproj" \
+            | sort -u | awk '{ print length, $0 }' | sort -n | cut -d' ' -f2- | paste -sd' ' -)
+          if [ -z "$ids" ]; then
+            echo "::error::Couldn't find a bundle ID in $project."; exit 1
+          fi
+          echo "scheme=$(basename "$project" .xcodeproj)" >> "$GITHUB_OUTPUT"
+          echo "bundle_ids=$ids" >> "$GITHUB_OUTPUT"
+          echo "Found $(basename "$project") with $ids"
+
+      - name: Install Codemagic's tools
+        run: pipx install codemagic-cli-tools
+
+      - name: Register the bundle ID and find the app
+        id: app
+        env:
+          BUNDLE_IDS: ${{ steps.project.outputs.bundle_ids }}
+          SCHEME: ${{ steps.project.outputs.scheme }}
+        run: |
+          for id in $BUNDLE_IDS; do
+            found=$(app-store-connect bundle-ids list --bundle-id-identifier "$id" --strict-match-identifier --json | jq 'length')
+            if [ "${found:-0}" = 0 ]; then
+              app-store-connect bundle-ids create "$id" --name "$SCHEME ${id##*.}" > /dev/null
+              echo "Registered $id"
+            fi
+          done
+
+          main_id=${BUNDLE_IDS%% *}
+          app_id=$(app-store-connect apps list --bundle-id-identifier "$main_id" --strict-match-identifier --json \
+            | jq -r --arg b "$main_id" '[.[] | select(.attributes.bundleId == $b) | .id][0] // empty')
+          if [ -z "$app_id" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::$main_id is registered. Now make the app in App Store Connect, then run Ship again."
+            {
+              echo "### One step left, and only you can do it"
+              echo "\`$main_id\` is registered with Apple. Now make the app's record:"
+              echo
+              echo "1. Open [App Store Connect](https://appstoreconnect.apple.com/apps) and tap **+**, then **New App**."
+              echo "2. Pick **iOS** and the bundle ID \`$main_id\`. Any SKU works."
+              echo "3. Under **TestFlight**, add an internal group with yourself in it and automatic distribution on."
+              echo
+              echo "Then run Ship again."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # One past the latest build on TestFlight; 1 for a new app.
+          latest=$(app-store-connect get-latest-testflight-build-number "$app_id" | tail -1 | tr -dc '0-9')
+          echo "build=$(( ${latest:-0} + 1 ))" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+  testflight:
+    name: Build and upload to TestFlight
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      SCHEME: ${{ needs.prepare.outputs.scheme }}
+      BUILD: ${{ needs.prepare.outputs.build }}
+      BUNDLE_IDS: ${{ needs.prepare.outputs.bundle_ids }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install Codemagic's tools
+        run: pipx install codemagic-cli-tools
+
+      # The certificate is matched to CERTIFICATE_PRIVATE_KEY, so every app shares the one
+      # distribution certificate and it's only ever made once.
+      - name: Signing
+        env:
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          RAW_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          RAW_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+          CERTIFICATE_PRIVATE_KEY: ${{ secrets.CERTIFICATE_PRIVATE_KEY }}
+        run: |
+          export APP_STORE_CONNECT_ISSUER_ID=$(printf '%s' "$RAW_ISSUER_ID" | tr -d '[:space:]')
+          export APP_STORE_CONNECT_KEY_IDENTIFIER=$(printf '%s' "$RAW_KEY_ID" | tr -d '[:space:]')
+          keychain initialize
+          for id in $BUNDLE_IDS; do
+            app-store-connect fetch-signing-files "$id" --strict-match-identifier --type IOS_APP_STORE --create
+          done
+          keychain add-certificates
+          xcode-project use-profiles
+
+      - name: Number the build
+        run: sed -i '' "s/CURRENT_PROJECT_VERSION = [0-9]*;/CURRENT_PROJECT_VERSION = $BUILD;/g" "$SCHEME.xcodeproj/project.pbxproj"
+
+      - name: Build the IPA
+        run: xcode-project build-ipa --project "$SCHEME.xcodeproj" --scheme "$SCHEME"
+
+      - name: Upload to TestFlight
+        env:
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          RAW_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          RAW_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+        run: |
+          export APP_STORE_CONNECT_ISSUER_ID=$(printf '%s' "$RAW_ISSUER_ID" | tr -d '[:space:]')
+          export APP_STORE_CONNECT_KEY_IDENTIFIER=$(printf '%s' "$RAW_KEY_ID" | tr -d '[:space:]')
+          app-store-connect publish --path "$(find build/ios/ipa -name '*.ipa' | head -1)"
+          echo "::notice::$SCHEME build $BUILD uploaded to TestFlight"
+
+      - name: Put the keychain back
+        if: always()
+        run: keychain use-login || true

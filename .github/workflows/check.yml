@@ -1,0 +1,54 @@
+name: Check the starter
+
+# Makes a sample app with new_app.py and compiles it, so a change here can't quietly break the
+# next new app. It needs no secrets.
+
+on:
+  push:
+    branches: [main]
+    paths: ["template/**", "new_app.py", ".github/workflows/check.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sample:
+    name: Make and compile a sample app
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Make the sample
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pillow numpy
+          "$RUNNER_TEMP/venv/bin/python" new_app.py "Sample & Test" --out "$RUNNER_TEMP/sample-test" --color teal
+
+      - name: Compile it
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/sample-test"
+          xcodebuild build \
+            -project SampleTest.xcodeproj \
+            -scheme SampleTest \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build.log
+
+      - name: Compiler errors
+        if: failure()
+        run: |
+          echo "### Compiler errors" >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:" "$RUNNER_TEMP/sample-test/build.log" | sort -u | head -150 | tee -a "$GITHUB_STEP_SUMMARY" || true
